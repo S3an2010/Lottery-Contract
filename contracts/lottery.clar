@@ -11,6 +11,8 @@
 (define-constant err-invalid-ticket-price (err u306))
 (define-constant err-invalid-duration (err u307))
 (define-constant err-transfer-failed (err u308))
+(define-constant err-invalid-name (err u309))
+(define-constant err-invalid-lottery-id (err u310))
 
 ;; Data structures
 (define-map lotteries
@@ -43,14 +45,17 @@
   (let (
     (lottery-id (var-get next-lottery-id))
     (end-block (+ block-height duration))
+    (validated-name (unwrap! (some name) err-invalid-name))
   )
     (asserts! (is-eq tx-sender contract-owner) err-owner-only)
     (asserts! (> ticket-price u0) err-invalid-ticket-price)
     (asserts! (> duration u0) err-invalid-duration)
+    (asserts! (> (len name) u0) err-invalid-name)
+    (asserts! (< lottery-id u1000000) err-invalid-lottery-id) ;; Prevent overflow
 
     (map-set lotteries { lottery-id: lottery-id }
       {
-        name: name,
+        name: validated-name,
         ticket-price: ticket-price,
         end-block: end-block,
         total-tickets: u0,
@@ -66,12 +71,17 @@
 
 (define-public (buy-ticket (lottery-id uint))
   (let (
-    (lottery (unwrap! (map-get? lotteries { lottery-id: lottery-id }) err-lottery-not-found))
+    (validated-lottery-id (unwrap! (some lottery-id) err-invalid-lottery-id))
+    (lottery (unwrap! (map-get? lotteries { lottery-id: validated-lottery-id }) err-lottery-not-found))
     (current-tickets (get total-tickets lottery))
     (user-ticket-data (default-to { ticket-count: u0 } 
-      (map-get? user-tickets { lottery-id: lottery-id, user: tx-sender })))
+      (map-get? user-tickets { lottery-id: validated-lottery-id, user: tx-sender })))
     (ticket-price (get ticket-price lottery))
   )
+    ;; Validate inputs
+    (asserts! (< lottery-id u1000000) err-invalid-lottery-id)
+    (asserts! (< current-tickets u1000000) err-no-participants) ;; Prevent overflow
+
     ;; Validate lottery state
     (asserts! (< block-height (get end-block lottery)) err-lottery-ended)
     (asserts! (is-eq (get status lottery) "active") err-lottery-ended)
@@ -80,15 +90,15 @@
     (match (stx-transfer? ticket-price tx-sender (as-contract tx-sender))
       success (begin
         ;; Record ticket ownership
-        (map-set tickets { lottery-id: lottery-id, ticket-number: current-tickets }
+        (map-set tickets { lottery-id: validated-lottery-id, ticket-number: current-tickets }
           { owner: tx-sender }
         )
         ;; Update user ticket count
-        (map-set user-tickets { lottery-id: lottery-id, user: tx-sender }
+        (map-set user-tickets { lottery-id: validated-lottery-id, user: tx-sender }
           { ticket-count: (+ (get ticket-count user-ticket-data) u1) }
         )
         ;; Update lottery data
-        (map-set lotteries { lottery-id: lottery-id }
+        (map-set lotteries { lottery-id: validated-lottery-id }
           (merge lottery {
             total-tickets: (+ current-tickets u1),
             prize-pool: (+ (get prize-pool lottery) ticket-price)
@@ -103,10 +113,15 @@
 
 (define-public (draw-winner (lottery-id uint) (winning-ticket uint))
   (let (
-    (lottery (unwrap! (map-get? lotteries { lottery-id: lottery-id }) err-lottery-not-found))
-    (ticket-data (unwrap! (map-get? tickets { lottery-id: lottery-id, ticket-number: winning-ticket }) err-lottery-not-found))
+    (validated-lottery-id (unwrap! (some lottery-id) err-invalid-lottery-id))
+    (lottery (unwrap! (map-get? lotteries { lottery-id: validated-lottery-id }) err-lottery-not-found))
+    (ticket-data (unwrap! (map-get? tickets { lottery-id: validated-lottery-id, ticket-number: winning-ticket }) err-lottery-not-found))
     (winner-address (get owner ticket-data))
   )
+    ;; Validate inputs
+    (asserts! (< lottery-id u1000000) err-invalid-lottery-id)
+    (asserts! (< winning-ticket u1000000) err-lottery-not-found)
+
     ;; Only owner can draw winner
     (asserts! (is-eq tx-sender contract-owner) err-owner-only)
     ;; Lottery must have ended
@@ -119,7 +134,7 @@
     (asserts! (is-eq (get status lottery) "active") err-lottery-ended)
 
     ;; Update lottery with winner
-    (map-set lotteries { lottery-id: lottery-id }
+    (map-set lotteries { lottery-id: validated-lottery-id }
       (merge lottery {
         winner: (some winner-address),
         status: "completed"
@@ -131,10 +146,14 @@
 
 (define-public (claim-prize (lottery-id uint))
   (let (
-    (lottery (unwrap! (map-get? lotteries { lottery-id: lottery-id }) err-lottery-not-found))
+    (validated-lottery-id (unwrap! (some lottery-id) err-invalid-lottery-id))
+    (lottery (unwrap! (map-get? lotteries { lottery-id: validated-lottery-id }) err-lottery-not-found))
     (winner (unwrap! (get winner lottery) err-lottery-not-found))
     (prize-amount (get prize-pool lottery))
   )
+    ;; Validate input
+    (asserts! (< lottery-id u1000000) err-invalid-lottery-id)
+
     ;; Only winner can claim
     (asserts! (is-eq tx-sender winner) err-owner-only)
     ;; Lottery must be completed
@@ -144,7 +163,7 @@
     (match (as-contract (stx-transfer? prize-amount tx-sender winner))
       success (begin
         ;; Mark as claimed
-        (map-set lotteries { lottery-id: lottery-id }
+        (map-set lotteries { lottery-id: validated-lottery-id }
           (merge lottery { status: "claimed" })
         )
         (ok prize-amount)
